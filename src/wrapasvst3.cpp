@@ -148,6 +148,8 @@ void utf8_to_utf16l(const char *utf8string, uint16_t *target, size_t targetsize)
 
 tresult PLUGIN_API ClapAsVst3::initialize(FUnknown *context)
 {
+  // Hosts call initialize() on their main thread; the editor's resize requests come from it.
+  _main_thread_id = std::this_thread::get_id();
   auto result = super::initialize(context);
   // IPluginBase::initialize documents the context as mandatory, but a host that passes
   // null should not take the plugin down with it
