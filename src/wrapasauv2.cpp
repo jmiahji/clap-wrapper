@@ -708,21 +708,8 @@ void WrapAsAUV2::param_rescan(clap_param_rescan_flags flags)
   // to say, not a rescan's.)
   if ((flags & (CLAP_PARAM_RESCAN_ALL | CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT)) == 0)
   {
-    std::vector<AudioUnitParameterID> ids;
-    {
-      std::lock_guard<std::mutex> guard(_paramTreeMutex);
-      ids = _orderedParameterList;
-    }
-    for (auto id : ids)
-    {
-      AudioUnitEvent myEvent;
-      myEvent.mEventType = kAudioUnitEvent_ParameterValueChange;
-      myEvent.mArgument.mParameter.mAudioUnit = GetComponentInstance();
-      myEvent.mArgument.mParameter.mParameterID = id;
-      myEvent.mArgument.mParameter.mScope = kAudioUnitScope_Global;
-      myEvent.mArgument.mParameter.mElement = 0;
-      AUEventListenerNotify(NULL, NULL, &myEvent);
-    }
+    // Notifying under the AU lock deadlocks with listeners reading values on other threads.
+    _rescannedValuesPending.store(true, std::memory_order_release);
     if (_isBypassed != wasBypassed)
       PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
     return;
@@ -2169,8 +2156,29 @@ void WrapAsAUV2::pushQueuedEventsToHost()
   }
 }
 
+void WrapAsAUV2::notifyRescannedValues()
+{
+  std::vector<AudioUnitParameterID> ids;
+  {
+    std::lock_guard<std::mutex> guard(_paramTreeMutex);
+    ids = _orderedParameterList;
+  }
+  for (auto id : ids)
+  {
+    AudioUnitEvent myEvent;
+    myEvent.mEventType = kAudioUnitEvent_ParameterValueChange;
+    myEvent.mArgument.mParameter.mAudioUnit = GetComponentInstance();
+    myEvent.mArgument.mParameter.mParameterID = id;
+    myEvent.mArgument.mParameter.mScope = kAudioUnitScope_Global;
+    myEvent.mArgument.mParameter.mElement = 0;
+    AUEventListenerNotify(NULL, NULL, &myEvent);
+  }
+}
+
 void WrapAsAUV2::onIdle()
 {
+  if (_rescannedValuesPending.exchange(false, std::memory_order_acq_rel)) notifyRescannedValues();
+
   // Preserve pending work when a host lifecycle call owns the CLAP main-thread state.
   // Waiting here could block the real UI thread while host initialization waits for it.
   const std::unique_lock<ausdk::AUMutex> mainThreadGuard(*_mainThreadMutex, std::try_to_lock);

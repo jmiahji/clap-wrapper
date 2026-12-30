@@ -822,6 +822,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // onIdle() and again after an idle flush, so a value the flush pulled out of
   // the plugin does not wait a further tick to be announced.
   void pushQueuedEventsToHost();
+  void notifyRescannedValues();
 
   // context menu extension
   bool supportsContextMenu() const override
@@ -1013,6 +1014,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // PropertyChanged() runs the host's listeners synchronously; the preset-list
   // and mark-dirty flags below take the same route for the same reason.
   std::atomic_bool _bypassChanged{false};
+
+  // A values rescan's notifications, for onIdle() to send without the AU lock.
+  std::atomic_bool _rescannedValuesPending{false};
 
   // The bypass parameter and kAudioUnitProperty_BypassEffect are one control
   // with two faces, and this is what keeps them in step: give it whatever a
