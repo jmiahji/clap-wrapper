@@ -647,12 +647,23 @@ void WrapAsAUV2::setupParameters(const clap_plugin_t *plugin, const clap_plugin_
           {
             _clumps.addClump(paraminfo.module);
           }
+          // A host write to the bypass parameter that is still queued is newer
+          // than the value just read from the plugin, which will be handed it at
+          // the next render or flush. Read back here, the old value would undo
+          // the host's write in the property and the element while the plugin
+          // goes on to apply it. Live does exactly this when it opens a Set: it
+          // sets BypassEffect to 1, restores the state - the plugin rescans its
+          // values - reads BypassEffect back as 0, and so never sets it to 0;
+          // the queued 1 then reaches the plugin and leaves it bypassed.
+          const bool hostWriteQueued =
+              (paraminfo.flags & CLAP_PARAM_IS_BYPASS) && _bypassWritePending.load();
           if (paraminfo.flags & CLAP_PARAM_IS_BYPASS)
           {
             _bypassParamID = paraminfo.id;
-            _isBypassed = (result >= 0.5 * (paraminfo.min_value + paraminfo.max_value));
+            if (!hostWriteQueued)
+              _isBypassed = (result >= 0.5 * (paraminfo.min_value + paraminfo.max_value));
           }
-          Globals()->SetParameter(paraminfo.id, result);
+          if (!hostWriteQueued) Globals()->SetParameter(paraminfo.id, result);
           _orderedParameterList.push_back(static_cast<AudioUnitParameterID>(paraminfo.id));
         }
       }
@@ -827,6 +838,7 @@ OSStatus WrapAsAUV2::SetParameter(AudioUnitParameterID inID, AudioUnitScope inSc
       // render, so without this the queue would have two writers.
       ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
       auto &param = p->second.get()->info();
+      if (inID == _bypassParamID) _bypassWritePending = true;
       if (_processAdapter)
       {
         _processAdapter->addParameterEvent(param, inValue, inBufferOffsetInFrames);
@@ -1020,6 +1032,43 @@ Float64 WrapAsAUV2::GetLatency()
     return latencytime;
   }
   return 0.0;
+}
+
+// The names of a stepped parameter's values, as JUCE's Audio Unit gave them: hosts such as Live
+// show such a parameter as a switch or a list only when they have them.
+OSStatus WrapAsAUV2::GetParameterValueStrings(AudioUnitScope inScope, AudioUnitParameterID inParameterID,
+                                              CFArrayRef *outStrings)
+{
+  if (inScope != kAudioUnitScope_Global || !_plugin || !_plugin->_ext._params)
+    return kAudioUnitErr_InvalidProperty;
+  clap_param_info_t info{};
+  {
+    std::lock_guard<std::mutex> guard(_paramTreeMutex);
+    auto pi = _parametertree.find(inParameterID);
+    if (pi == _parametertree.end()) return kAudioUnitErr_InvalidProperty;
+    info = pi->second->info();
+  }
+  if (!(info.flags & CLAP_PARAM_IS_STEPPED)) return kAudioUnitErr_InvalidProperty;
+  const auto count = (long long)std::llround(info.max_value - info.min_value) + 1;
+  if (count < 1 || count > 1024) return kAudioUnitErr_InvalidProperty;
+  if (outStrings == nullptr) return noErr;
+
+  auto guarantee_mainthread = _plugin->AlwaysMainThread();
+  auto array = CFArrayCreateMutable(kCFAllocatorDefault, (CFIndex)count, &kCFTypeArrayCallBacks);
+  if (!array) return kAudio_MemFullError;
+  for (long long i = 0; i < count; ++i)
+  {
+    char buf[256] = {0};
+    if (!_plugin->_ext._params->value_to_text(_plugin->_plugin, info.id, info.min_value + (double)i, buf,
+                                              sizeof(buf)))
+      snprintf(buf, sizeof(buf), "%lld", (long long)info.min_value + i);
+    auto text = CFStringCreateWithCString(kCFAllocatorDefault, buf, kCFStringEncodingUTF8);
+    if (!text) text = CFStringCreateWithCString(kCFAllocatorDefault, buf, kCFStringEncodingISOLatin1);
+    CFArrayAppendValue(array, text);
+    CFRelease(text);
+  }
+  *outStrings = array;  // the host releases it
+  return noErr;
 }
 
 Float64 WrapAsAUV2::GetTailTime()
@@ -1924,6 +1973,7 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
     auto it_is = _plugin->AlwaysAudioThread();
 
     _processAdapter->process(data);
+    _bypassWritePending = false;  // the render handed the plugin every queued event
 
     // This render carried whatever was queued in either direction, so the next
     // idle tick has nothing to make up for. See onIdle().
@@ -2318,6 +2368,7 @@ void WrapAsAUV2::onIdle()
     {
       auto guarantee_audiothread = _plugin->AlwaysAudioThread();
       _processAdapter->flush();
+      _bypassWritePending = false;
     }
     else
     {
@@ -2327,6 +2378,7 @@ void WrapAsAUV2::onIdle()
       // the flush adapter -- so it is a real delivery, not a courtesy call.
       auto guarantee_mainthread = _plugin->AlwaysMainThread();
       flushParameters();
+      _bypassWritePending = false;
     }
   }
 

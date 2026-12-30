@@ -390,8 +390,10 @@ class WrapAsAUV2 : public ausdk::AUBase,
   virtual Float64 GetTailTime() override;
   virtual bool SupportsTail() override
   {
-    return false;
+    return true;  // GetTailTime() answers from the plugin's tail extension, 0 without one
   }
+  OSStatus GetParameterValueStrings(AudioUnitScope inScope, AudioUnitParameterID inParameterID,
+                                    CFArrayRef *outStrings) override;
 
   bool StreamFormatWritable(AudioUnitScope, AudioUnitElement) override
   {
@@ -1097,6 +1099,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // Held by Render() for its whole body, and taken by onIdle() to fence against
   // an in-flight render before it rebuilds the plugin. See onIdle().
   ClapWrapper::detail::shared::SpinLock _processLock;
+  // A host write to the bypass parameter is queued and the plugin has not been
+  // handed it yet. Set and cleared under _processLock; see setupParameters().
+  std::atomic<bool> _bypassWritePending{false};
 
   // the queue from audiothread to UI thread
   ClapWrapper::detail::shared::fixedqueue<queueEvent, 8192> _queueToUI;

@@ -1554,6 +1554,10 @@ void ClapAsVst3::setupPresets()
   // count must not change once the component is active (the process adapter
   // holds a raw pointer into the container), so onIdle() grows it in place.
   // Only a completed crawl is published; a mid-crawl size is a fragment.
+  // A short wait, as the Audio Unit's factory presets have: a crawl that finishes in it gives the host a
+  // complete list at once, where a list grown later is news (titles, values, program list) that a host such as
+  // Live takes for a change to the project it has just opened. A slower crawl still arrives through onIdle().
+  _presetIndex->waitUntilComplete(250);
   const auto presetCount = _presetIndex->isComplete() ? _presetIndex->size() : 0;
 
   auto *selector = Vst3Parameter::createPresetSelector(id, (int32_t)presetCount);
