@@ -708,8 +708,16 @@ void WrapAsAUV2::param_rescan(clap_param_rescan_flags flags)
   // to say, not a rescan's.)
   if ((flags & (CLAP_PARAM_RESCAN_ALL | CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT)) == 0)
   {
-    // Notifying under the AU lock deadlocks with listeners reading values on other threads.
-    _rescannedValuesPending.store(true, std::memory_order_release);
+    // On the main thread the listeners hear of the values at once. Live restores a Set's state
+    // there and starts the Set's automation 25 to 35 ms later; notifications that arrive after
+    // that read to Live as the plugin moving its own parameters, and it overrides the automation
+    // of every automated one. From another thread, notifying under the AU lock deadlocks with a
+    // listener that holds Apple's listener lock and waits for the AU lock in
+    // AudioUnitGetParameter, so onIdle() sends them.
+    if (auv2shared_mm_is_main_thread())
+      notifyRescannedValues();
+    else
+      _rescannedValuesPending.store(true, std::memory_order_release);
     if (_isBypassed != wasBypassed)
       PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
     return;

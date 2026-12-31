@@ -1015,7 +1015,8 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // and mark-dirty flags below take the same route for the same reason.
   std::atomic_bool _bypassChanged{false};
 
-  // A values rescan's notifications, for onIdle() to send without the AU lock.
+  // A values rescan's notifications from a thread other than the main one, for onIdle() to send
+  // without the AU lock.
   std::atomic_bool _rescannedValuesPending{false};
 
   // The bypass parameter and kAudioUnitProperty_BypassEffect are one control
