@@ -2954,19 +2954,32 @@ void WrapAsAUV2::PostConstructor()
   _os_attached.on();
 }
 
+static AudioChannelLayoutTag layoutTagFor(UInt32 channels)
+{
+  return channels == 1   ? kAudioChannelLayoutTag_Mono
+         : channels == 2 ? kAudioChannelLayoutTag_Stereo
+                         : kAudioChannelLayoutTag_Unknown;
+}
+
 std::vector<AudioChannelLayoutTag> WrapAsAUV2::GetChannelLayoutTags(AudioUnitScope scope,
                                                                     AudioUnitElement element)
 {
   if (scope != kAudioUnitScope_Input && scope != kAudioUnitScope_Output) return {};
-  switch (IOElement(scope, element).NumberChannels())
+  std::vector<AudioChannelLayoutTag> tags;
+  const auto add = [&tags](UInt32 channels)
   {
-    case 1:
-      return {kAudioChannelLayoutTag_Mono};
-    case 2:
-      return {kAudioChannelLayoutTag_Stereo};
-    default:
-      return {};
+    const auto tag = layoutTagFor(channels);
+    if (tag != kAudioChannelLayoutTag_Unknown && std::find(tags.begin(), tags.end(), tag) == tags.end())
+      tags.push_back(tag);
+  };
+  // Logic scans a stereo instance, then refuses tracks whose layout is missing here.
+  add(IOElement(scope, element).NumberChannels());
+  for (const auto &caps : _channelCapsCache)
+  {
+    const auto &busses = scope == kAudioUnitScope_Input ? caps.inputBusChannels : caps.outputBusChannels;
+    if (element < busses.size()) add(busses[element]);
   }
+  return tags;
 }
 
 UInt32 WrapAsAUV2::GetAudioChannelLayout(AudioUnitScope scope, AudioUnitElement element,
@@ -2975,12 +2988,13 @@ UInt32 WrapAsAUV2::GetAudioChannelLayout(AudioUnitScope scope, AudioUnitElement 
   const auto size = Base::GetAudioChannelLayout(scope, element, outLayoutPtr, outWritable);
   if (size > 0) return size;
   // Until a host sets one, a bus has the layout its channel count implies.
-  const auto tags = GetChannelLayoutTags(scope, element);
-  if (tags.empty()) return 0;
+  if (scope != kAudioUnitScope_Input && scope != kAudioUnitScope_Output) return 0;
+  const auto tag = layoutTagFor(IOElement(scope, element).NumberChannels());
+  if (tag == kAudioChannelLayoutTag_Unknown) return 0;
   outWritable = true;
   if (outLayoutPtr)
   {
-    outLayoutPtr->mChannelLayoutTag = tags.front();
+    outLayoutPtr->mChannelLayoutTag = tag;
     outLayoutPtr->mChannelBitmap = 0;
     outLayoutPtr->mNumberChannelDescriptions = 0;
   }
