@@ -180,6 +180,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 
   //----from IEditControllerEx1--------------------------------
   tresult PLUGIN_API setComponentState(IBStream * /*state*/) override;
+  tresult PLUGIN_API setParamNormalized(Vst::ParamID tag, Vst::ParamValue value) override;
   IPlugView *PLUGIN_API createView(FIDString name) override;
   /** Gets for a given paramID and normalized value its associated string representation. */
   tresult PLUGIN_API getParamStringByValue(Vst::ParamID id, Vst::ParamValue valueNormalized /*in*/,
@@ -505,6 +506,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   // The selector parameter, or nullptr. Its presetCount() - never the live size
   // of _presetIndex - is what the host has been told about.
   Vst3Parameter *presetSelector() const;
+  void servicePresetLoadRequest();
   // Moves the selector to `index` and tells the host, as a bracketed edit.
   void moveSelectorTo(Vst3Parameter &param, size_t index);
   bool isPresetProgramList(Vst::ProgramListID listId) const

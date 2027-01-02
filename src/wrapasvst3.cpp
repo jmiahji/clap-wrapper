@@ -1316,7 +1316,7 @@ void ClapAsVst3::setupAudioBusses(const clap_plugin_t *plugin,
   auto numAudioInputs = audioports->count(plugin, true);
   auto numAudioOutputs = audioports->count(plugin, false);
 
-  fprintf(stderr, "\tAUDIO in: %d, out: %d\n", (int)numAudioInputs, (int)numAudioOutputs);
+  LOGINFO("[clap-wrapper] vst3: audio in: {}, out: {}", numAudioInputs, numAudioOutputs);
 
   for (decltype(numAudioInputs) i = 0; i < numAudioInputs; ++i)
   {
@@ -1602,7 +1602,7 @@ void ClapAsVst3::onPresetIndexComplete()
 
 void ClapAsVst3::onRequestPresetLoad(size_t presetIndex)
 {
-  // Audio thread. Record and return - see the member's comment on coalescing.
+  // Audio thread, or main thread from setParamNormalized(). Record and return - see the member's comment on coalescing.
   //
   // A value equal to the one already in effect is not a request: the
   // parameter stream carries the selector's value, not its edges, and acting
@@ -1986,28 +1986,8 @@ const char *ClapAsVst3::host_get_name()
   return wrapper_hostname.c_str();
 }
 
-void ClapAsVst3::onIdle()
+void ClapAsVst3::servicePresetLoadRequest()
 {
-  if (!_plugin || !_plugin->_plugin) return;
-
-  // On the run loop path this is the host's own main thread and the lock is
-  // uncontended. On the Linux helper thread it is not, so take it with
-  // try_lock: the helper holds a module-wide lock while it idles, and blocking
-  // here would stall every other instance behind whichever one the host is
-  // currently inside. Anything skipped is picked up on the next tick.
-  std::unique_lock<std::recursive_mutex> mainThreadGuard(_mainThreadLock, std::try_to_lock);
-  if (!mainThreadGuard.owns_lock()) return;
-
-  // Makes clap_host_thread_check::is_main_thread() answer true for the
-  // duration. The lock above is what earns that answer rather than merely
-  // asserting it: while it is held, the thread the host calls the main thread
-  // cannot be in here as well.
-  auto mainThreadOverride = _plugin->AlwaysMainThread();
-
-  // A preset the host asked for on the audio thread, and a preset list that
-  // filled in on the crawl thread. Both have to happen here: from_location()
-  // is [main-thread], and so is notifyProgramListChange().
-  //
   // Take only an actual request: a plain exchange would also take the
   // kAdoptNextPresetValue setState() left there and disarm the adopt.
   auto requested = _presetLoadRequest.load();
@@ -2047,6 +2027,49 @@ void ClapAsVst3::onIdle()
       }
     }
   }
+}
+
+tresult PLUGIN_API ClapAsVst3::setParamNormalized(Vst::ParamID tag, Vst::ParamValue value)
+{
+  const auto result = super::setParamNormalized(tag, value);
+  auto *selector = tag == _presetParamId ? presetSelector() : nullptr;
+  if (result != kResultOk || !selector || !_plugin || !_plugin->_plugin) return result;
+
+  // A host may choose a program here and never process audio to deliver it.
+  const auto index = static_cast<int64_t>(selector->asClapValue(value) + 0.5);
+  if (index < 0) return result;
+  onRequestPresetLoad(static_cast<size_t>(index));
+  if (_main_thread_id != std::this_thread::get_id()) return result;
+  std::unique_lock<std::recursive_mutex> mainThreadGuard(_mainThreadLock, std::try_to_lock);
+  if (!mainThreadGuard.owns_lock()) return result;
+  auto mainThreadOverride = _plugin->AlwaysMainThread();
+  servicePresetLoadRequest();
+  return result;
+}
+
+void ClapAsVst3::onIdle()
+{
+  if (!_plugin || !_plugin->_plugin) return;
+
+  // On the run loop path this is the host's own main thread and the lock is
+  // uncontended. On the Linux helper thread it is not, so take it with
+  // try_lock: the helper holds a module-wide lock while it idles, and blocking
+  // here would stall every other instance behind whichever one the host is
+  // currently inside. Anything skipped is picked up on the next tick.
+  std::unique_lock<std::recursive_mutex> mainThreadGuard(_mainThreadLock, std::try_to_lock);
+  if (!mainThreadGuard.owns_lock()) return;
+
+  // Makes clap_host_thread_check::is_main_thread() answer true for the
+  // duration. The lock above is what earns that answer rather than merely
+  // asserting it: while it is held, the thread the host calls the main thread
+  // cannot be in here as well.
+  auto mainThreadOverride = _plugin->AlwaysMainThread();
+
+  // A preset the host asked for on the audio thread, and a preset list that
+  // filled in on the crawl thread. Both have to happen here: from_location()
+  // is [main-thread], and so is notifyProgramListChange().
+  //
+  servicePresetLoadRequest();
 
   if (_presetListChanged.exchange(false))
   {
