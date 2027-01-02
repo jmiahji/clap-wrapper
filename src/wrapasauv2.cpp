@@ -1903,9 +1903,45 @@ OSStatus WrapAsAUV2::Reset(AudioUnitScope scope, AudioUnitElement element)
   return noErr;
 }
 
+// CLAP has no ramps, and a host schedules one again for each block it spans.
+void WrapAsAUV2::queueRampedParameters(UInt32 inFrames)
+{
+  if (inFrames == 0) return;
+  // At most 65 values for each ramp: the event queue holds 8192 without allocating.
+  const SInt64 framesPerValue = std::max<SInt64>(32, inFrames / 64);
+  for (const auto &event : GetParamEventList())
+  {
+    if (event.eventType != kParameterEvent_Ramped) continue;
+    const auto &ramp = event.eventValues.ramp;
+    const SInt64 start = ramp.startBufferOffset;
+    const SInt64 end = start + static_cast<SInt64>(ramp.durationInFrames);
+    const SInt64 blockEnd = static_cast<SInt64>(inFrames);
+    if (start >= blockEnd) continue;
+
+    const auto setAt = [&](SInt64 frame)
+    {
+      AudioUnitParameterValue value = ramp.endValue;
+      if (frame < end)
+      {
+        const double progress = static_cast<double>(frame - start) / static_cast<double>(end - start);
+        value = static_cast<AudioUnitParameterValue>(
+            ramp.startValue + progress * (static_cast<double>(ramp.endValue) - ramp.startValue));
+      }
+      SetParameter(event.parameter, event.scope, event.element, value,
+                   static_cast<UInt32>(std::clamp<SInt64>(frame, 0, blockEnd - 1)));
+    };
+    const SInt64 last = std::min(end, blockEnd);
+    for (SInt64 frame = std::max<SInt64>(start, 0); frame < last; frame += framesPerValue) setAt(frame);
+    setAt(last);
+  }
+}
+
 OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTimeStamp &inTimeStamp,
                             UInt32 inFrames)
 {
+  // Before the lock below, which SetParameter takes.
+  queueRampedParameters(inFrames);
+
   // None of the flags a host may set on the way in mean "do not process":
   // DoNotCheckRenderArgs only tells AUBase to skip its argument checks, and an
   // input the upstream unit marked silent still has to reach a plugin that may

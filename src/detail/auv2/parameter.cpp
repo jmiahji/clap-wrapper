@@ -33,6 +33,9 @@ void Parameter::updateInfo(const clap_plugin_t *plugin, const clap_plugin_params
   flags |= kAudioUnitParameterFlag_Global;
 
   if (!(info.flags & CLAP_PARAM_IS_AUTOMATABLE)) flags |= kAudioUnitParameterFlag_NonRealTime;
+  // Render() gives the plugin a ramp as values.
+  else if (!(info.flags & (CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_READONLY)))
+    flags |= kAudioUnitParameterFlag_CanRamp;
   if (!(info.flags & CLAP_PARAM_IS_HIDDEN))
   {
     if (info.flags & CLAP_PARAM_IS_READONLY)

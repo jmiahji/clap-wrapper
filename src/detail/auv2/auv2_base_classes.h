@@ -616,6 +616,8 @@ class WrapAsAUV2 : public ausdk::AUBase,
   OSStatus CopyClumpName(AudioUnitScope inScope, UInt32 inClumpID, UInt32 inDesiredNameLength,
                          CFStringRef *outClumpName) override;
 
+  void queueRampedParameters(UInt32 inFrames);
+
   // ---------------- Clap::IHost
   void mark_dirty() override
   {
