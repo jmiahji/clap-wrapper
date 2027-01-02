@@ -78,6 +78,18 @@ class Vst3Parameter : public Steinberg::Vst::Parameter
     if (range <= 0.0) return 0.0;
     return (clapvalue - min_value) / range;
   }
+  // The SDK's toPlain and toNormalized return the value unchanged, wrong for ranges beyond 0 to 1.
+  Steinberg::Vst::ParamValue toPlain(Steinberg::Vst::ParamValue valueNormalized) const override
+  {
+    if (isWrapperOwned()) return super::toPlain(valueNormalized);
+    return asClapValue(valueNormalized);
+  }
+  Steinberg::Vst::ParamValue toNormalized(Steinberg::Vst::ParamValue plainValue) const override
+  {
+    if (isWrapperOwned()) return super::toNormalized(plainValue);
+    return asVst3Value(plainValue);
+  }
+
   static Vst3Parameter *create(const clap_param_info_t *info,
                                std::function<Steinberg::Vst::UnitID(const char *modulepath)> getUnitId);
   static Vst3Parameter *create(uint8_t bus, uint8_t channel, uint8_t cc, Steinberg::Vst::ParamID id);
