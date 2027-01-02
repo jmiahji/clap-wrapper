@@ -168,8 +168,7 @@ WrapAsAUV2::WrapAsAUV2(const std::string &clapname, const std::string &clapid, i
   _underlying_hostname = os::getHostAppName();
   _plugin = Clap::Plugin::createInstance(_library._pluginFactory, _desc->id, this);
   ausdk::ThrowExceptionIf(!_plugin || !_plugin->initialize(), kAudioUnitErr_FailedInitialization);
-  std::cout << "[clap-wrapper] auv2: Initialized '" << _desc->id << "' / '" << _desc->name << "' / '"
-            << _desc->version << "'" << std::endl;
+  LOGINFO("[clap-wrapper] auv2: Initialized '{}' / '{}' / '{}'", _desc->id, _desc->name, _desc->version);
 
   // Logic may initialize an AU on a worker while its editor and idle timer run.
   // The SDK holds this lock across its complete non-realtime dispatch, including
@@ -561,6 +560,7 @@ void WrapAsAUV2::setupParameters(const clap_plugin_t *plugin, const clap_plugin_
   std::lock_guard<std::mutex> guard(_paramTreeMutex);
 
   // _clumps is not cleared here, and cannot be -- see the note on the class.
+  const auto handedOver = _hostWritesHandedOver.load();
   _orderedParameterList.clear();
   _paramOrderingProvided = false;
   _bypassParamID = CLAP_INVALID_ID;
@@ -647,16 +647,8 @@ void WrapAsAUV2::setupParameters(const clap_plugin_t *plugin, const clap_plugin_
           {
             _clumps.addClump(paraminfo.module);
           }
-          // A host write to the bypass parameter that is still queued is newer
-          // than the value just read from the plugin, which will be handed it at
-          // the next render or flush. Read back here, the old value would undo
-          // the host's write in the property and the element while the plugin
-          // goes on to apply it. Live does exactly this when it opens a Set: it
-          // sets BypassEffect to 1, restores the state - the plugin rescans its
-          // values - reads BypassEffect back as 0, and so never sets it to 0;
-          // the queued 1 then reaches the plugin and leaves it bypassed.
-          const bool hostWriteQueued =
-              (paraminfo.flags & CLAP_PARAM_IS_BYPASS) && _bypassWritePending.load();
+          // A host write still queued is newer than the value just read from the plugin.
+          const bool hostWriteQueued = _parametertree[paraminfo.id]->lastHostWrite.load() > handedOver;
           if (paraminfo.flags & CLAP_PARAM_IS_BYPASS)
           {
             _bypassParamID = paraminfo.id;
@@ -833,7 +825,7 @@ OSStatus WrapAsAUV2::SetParameter(AudioUnitParameterID inID, AudioUnitScope inSc
       // render, so without this the queue would have two writers.
       ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
       auto &param = p->second.get()->info();
-      if (inID == _bypassParamID) _bypassWritePending = true;
+      p->second->lastHostWrite.store(++_hostWrites);
       if (_processAdapter)
       {
         _processAdapter->addParameterEvent(param, inValue, inBufferOffsetInFrames);
@@ -1397,9 +1389,9 @@ OSStatus WrapAsAUV2::SetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         // we're changing the state of bypass
         if (tempNewSetting != IsBypassEffect())
         {
-          if (!tempNewSetting && IsBypassEffect() && IsInitialized())
-          {  // turning bypass off and we're initialized
-            // Reset the CLAP processor's audio history before resuming from bypass.
+          // A plugin with a bypass parameter processes through the bypass: nothing is stale.
+          if (!tempNewSetting && IsBypassEffect() && IsInitialized() && _bypassParamID == CLAP_INVALID_ID)
+          {
             Reset(kAudioUnitScope_Global, 0);
           }
           SetBypassEffect(tempNewSetting);
@@ -1968,7 +1960,7 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
     auto it_is = _plugin->AlwaysAudioThread();
 
     _processAdapter->process(data);
-    _bypassWritePending = false;  // the render handed the plugin every queued event
+    _hostWritesHandedOver = _hostWrites.load();
 
     // This render carried whatever was queued in either direction, so the next
     // idle tick has nothing to make up for. See onIdle().
@@ -2039,76 +2031,26 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
   return noErr;
 }
 
-#define NOTIFYDIRECT
-
-/*
- NOTIFYDIRECT defined means that we send the events within the AUDIO thread.
- This works now fine in all hosts. The actualy strategy to pass it to the UI thread
- and automate it from there does not work. Investigation is needed.
- */
-
+// AUEventListenerNotify takes locks: edits reach the host from onIdle(), never the audio thread.
 void WrapAsAUV2::onBeginEdit(clap_id id)
 {
   _openGestures.fetch_add(1, std::memory_order_relaxed);
-
-#ifdef NOTIFYDIRECT
-  AudioUnitEvent myEvent;
-  myEvent.mEventType = kAudioUnitEvent_BeginParameterChangeGesture;
-  myEvent.mArgument.mParameter.mAudioUnit = GetComponentInstance();
-  myEvent.mArgument.mParameter.mParameterID = (AudioUnitParameterID)id;
-  myEvent.mArgument.mParameter.mScope = kAudioUnitScope_Global;
-  myEvent.mArgument.mParameter.mElement = 0;
-  AUEventListenerNotify(NULL, NULL, &myEvent);
-
-#else
-  _queueToUI.push(BeginEvent(id));
-#endif
+  _queueToUI.tryPush(BeginEvent(id));
 }
 
 void WrapAsAUV2::onPerformEdit(const clap_event_param_value_t *value)
 {
-#ifdef NOTIFYDIRECT
-  Globals()->SetParameter(value->param_id, value->value);
-
-  // A plugin that moves its own bypass - restoring a project, or a bypass
-  // control in its own UI - has to move the host's bypass button with it, and
-  // a parameter value change is not that: the button is a property. The queued
-  // branch below has carried this since the bypass parameter was supported,
-  // but NOTIFYDIRECT means that branch never runs.
-  noteBypassParameterValue(value->param_id, value->value);
-  AudioUnitEvent myEvent;
-  myEvent.mEventType = kAudioUnitEvent_ParameterValueChange;
-  myEvent.mArgument.mParameter.mAudioUnit = GetComponentInstance();
-  myEvent.mArgument.mParameter.mParameterID = (AudioUnitParameterID)value->param_id;
-  myEvent.mArgument.mParameter.mScope = kAudioUnitScope_Global;
-  myEvent.mArgument.mParameter.mElement = 0;
-  AUEventListenerNotify(NULL, NULL, &myEvent);
-#else
-
-  _queueToUI.push(ValueEvent(value));
-#endif
+  _queueToUI.tryPush(ValueEvent(value));
 }
 
 void WrapAsAUV2::onEndEdit(clap_id id)
 {
-  // Never below zero: an end without a begin must not make a later gesture
-  // look closed while it is still open.
+  // Never below zero: an end without a begin must not close a later gesture.
   auto open = _openGestures.load(std::memory_order_relaxed);
   while (open > 0 && !_openGestures.compare_exchange_weak(open, open - 1, std::memory_order_relaxed))
   {
   }
-
-#ifdef NOTIFYDIRECT
-  AudioUnitEvent myEvent;
-  myEvent.mEventType = kAudioUnitEvent_EndParameterChangeGesture;
-  myEvent.mArgument.mParameter.mAudioUnit = GetComponentInstance();
-  myEvent.mArgument.mParameter.mParameterID = (AudioUnitParameterID)id;
-  myEvent.mArgument.mParameter.mScope = kAudioUnitScope_Global;
-  myEvent.mArgument.mParameter.mElement = 0;
-  AUEventListenerNotify(NULL, NULL, &myEvent);
-#else
-  _queueToUI.push(EndEvent(id));
-#endif
+  _queueToUI.tryPush(EndEvent(id));
 }
 
 void WrapAsAUV2::pushQueuedEventsToHost()
@@ -2187,68 +2129,24 @@ void WrapAsAUV2::onIdle()
 {
   if (_rescannedValuesPending.exchange(false, std::memory_order_acq_rel)) notifyRescannedValues();
 
+  pushQueuedEventsToHost();
+
   // Preserve pending work when a host lifecycle call owns the CLAP main-thread state.
   // Waiting here could block the real UI thread while host initialization waits for it.
-  const std::unique_lock<ausdk::AUMutex> mainThreadGuard(*_mainThreadMutex, std::try_to_lock);
+  std::unique_lock<ausdk::AUMutex> mainThreadGuard(*_mainThreadMutex, std::try_to_lock);
   if (!mainThreadGuard.owns_lock()) return;
   if (!_plugin) return;
 
-  pushQueuedEventsToHost();
-
+  bool presetsChanged = false;
   if (_presetListChanged.exchange(false))
   {
-    // The crawl finished (or found more). Rebuild and tell the host to
-    // re-read; PropertyChanged is main-thread work, which is why the crawl
-    // thread only set a flag.
+    // The crawl thread only sets the flag: PropertyChanged is main-thread work.
     {
       std::lock_guard<std::mutex> lock(_presetCacheMutex);
       _presetCacheBuilt = false;
     }
     rebuildPresetCache();
-    PropertyChanged(kAudioUnitProperty_FactoryPresets, kAudioUnitScope_Global, 0);
-  }
-
-  if (_bypassChanged.exchange(false))
-  {
-    // The bypass moved from the plugin's side (see noteBypassParameterValue).
-    // The host's own bypass button follows this property and nothing else, so
-    // without it the button and the audio disagree until something else
-    // happens to refresh it.
-    LOGINFO("[clap-wrapper] auv2: bypass now {} (announced from the plugin side)",
-            _isBypassed ? "on" : "off");
-    PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
-  }
-
-  // Not while the plugin is in a parameter gesture. Logic records none of the
-  // parameter changes of a gesture that the PresentPreset notification below
-  // arrives in, as if it were a preset load - in Latch and Write the lane
-  // keeps the value from before the touch. A plugin can easily get there:
-  // the change that a gesture reports is often a change to its state as well,
-  // and a mark_dirty() for it reaches onIdle() before the gesture has ended.
-  // Once every gesture has ended the host has recorded what it needed, and the
-  // notification goes out on the next idle tick.
-  bool holdMarkDirty = false;
-  if (_requestMarkDirty && _openGestures.load(std::memory_order_relaxed) > 0)
-  {
-    const auto now = std::chrono::steady_clock::now();
-    if (!_markDirtyHeldSince) _markDirtyHeldSince = now;
-    holdMarkDirty = now - *_markDirtyHeldSince < kMaxMarkDirtyHold;
-  }
-
-  if (!holdMarkDirty && _requestMarkDirty.exchange(false))
-  {
-    _markDirtyHeldSince.reset();
-
-    // The plugin's state no longer matches what the host last read. Apple's
-    // v2->v3 bridge turns this into a KVO notification on the AUAudioUnit's
-    // fullState, so v3 hosts hear it too.
-    PropertyChanged(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0);
-    // Logic Pro does not listen to ClassInfo: a plugin whose state is not
-    // (only) its parameters changed, called mark_dirty, and Logic's Compare
-    // button stayed dark. What Logic does hear is the preset changing, so that
-    // is announced as well. The preset itself is unchanged, and a host that
-    // reads it gets the same answer as before.
-    PropertyChanged(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
+    presetsChanged = true;
   }
 
   if (_requestUICallback)
@@ -2384,7 +2282,7 @@ void WrapAsAUV2::onIdle()
     {
       auto guarantee_audiothread = _plugin->AlwaysAudioThread();
       _processAdapter->flush();
-      _bypassWritePending = false;
+      _hostWritesHandedOver = _hostWrites.load();
     }
     else
     {
@@ -2394,12 +2292,57 @@ void WrapAsAUV2::onIdle()
       // the flush adapter -- so it is a real delivery, not a courtesy call.
       auto guarantee_mainthread = _plugin->AlwaysMainThread();
       flushParameters();
-      _bypassWritePending = false;
+      _hostWritesHandedOver = _hostWrites.load();
     }
   }
 
-  // Announce anything the flush just produced in this tick rather than the next.
+  // Listeners can block on threads that wait for this lock: notify without it.
+  mainThreadGuard.unlock();
   pushQueuedEventsToHost();
+  if (presetsChanged) PropertyChanged(kAudioUnitProperty_FactoryPresets, kAudioUnitScope_Global, 0);
+
+  if (_bypassChanged.exchange(false))
+  {
+    // The bypass moved from the plugin's side (see noteBypassParameterValue).
+    // The host's own bypass button follows this property and nothing else, so
+    // without it the button and the audio disagree until something else
+    // happens to refresh it.
+    LOGINFO("[clap-wrapper] auv2: bypass now {} (announced from the plugin side)",
+            _isBypassed ? "on" : "off");
+    PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+  }
+
+  // Not while the plugin is in a parameter gesture. Logic records none of the
+  // parameter changes of a gesture that the PresentPreset notification below
+  // arrives in, as if it were a preset load - in Latch and Write the lane
+  // keeps the value from before the touch. A plugin can easily get there:
+  // the change that a gesture reports is often a change to its state as well,
+  // and a mark_dirty() for it reaches onIdle() before the gesture has ended.
+  // Once every gesture has ended the host has recorded what it needed, and the
+  // notification goes out on the next idle tick.
+  bool holdMarkDirty = false;
+  if (_requestMarkDirty && _openGestures.load(std::memory_order_relaxed) > 0)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (!_markDirtyHeldSince) _markDirtyHeldSince = now;
+    holdMarkDirty = now - *_markDirtyHeldSince < kMaxMarkDirtyHold;
+  }
+
+  if (!holdMarkDirty && _requestMarkDirty.exchange(false))
+  {
+    _markDirtyHeldSince.reset();
+
+    // The plugin's state no longer matches what the host last read. Apple's
+    // v2->v3 bridge turns this into a KVO notification on the AUAudioUnit's
+    // fullState, so v3 hosts hear it too.
+    PropertyChanged(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0);
+    // Logic Pro does not listen to ClassInfo: a plugin whose state is not
+    // (only) its parameters changed, called mark_dirty, and Logic's Compare
+    // button stayed dark. What Logic does hear is the preset changing, so that
+    // is announced as well. The preset itself is unchanged, and a host that
+    // reads it gets the same answer as before.
+    PropertyChanged(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
+  }
 }
 
 // The process adapter for the deactivated case: the real one lives between
@@ -2975,11 +2918,37 @@ void WrapAsAUV2::PostConstructor()
   _os_attached.on();
 }
 
+std::vector<AudioChannelLayoutTag> WrapAsAUV2::GetChannelLayoutTags(AudioUnitScope scope,
+                                                                    AudioUnitElement element)
+{
+  if (scope != kAudioUnitScope_Input && scope != kAudioUnitScope_Output) return {};
+  switch (IOElement(scope, element).NumberChannels())
+  {
+    case 1:
+      return {kAudioChannelLayoutTag_Mono};
+    case 2:
+      return {kAudioChannelLayoutTag_Stereo};
+    default:
+      return {};
+  }
+}
+
 UInt32 WrapAsAUV2::GetAudioChannelLayout(AudioUnitScope scope, AudioUnitElement element,
                                          AudioChannelLayout *outLayoutPtr, bool &outWritable)
 {
-  // TODO: This is never called so the layout is never found
-  return Base::GetAudioChannelLayout(scope, element, outLayoutPtr, outWritable);
+  const auto size = Base::GetAudioChannelLayout(scope, element, outLayoutPtr, outWritable);
+  if (size > 0) return size;
+  // Until a host sets one, a bus has the layout its channel count implies.
+  const auto tags = GetChannelLayoutTags(scope, element);
+  if (tags.empty()) return 0;
+  outWritable = true;
+  if (outLayoutPtr)
+  {
+    outLayoutPtr->mChannelLayoutTag = tags.front();
+    outLayoutPtr->mChannelBitmap = 0;
+    outLayoutPtr->mNumberChannelDescriptions = 0;
+  }
+  return static_cast<UInt32>(offsetof(AudioChannelLayout, mChannelDescriptions));
 }
 
 void WrapAsAUV2::send(const Clap::AUv2::clap_multi_event_t &event)

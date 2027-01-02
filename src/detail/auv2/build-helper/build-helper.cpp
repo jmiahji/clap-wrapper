@@ -486,12 +486,19 @@ int main(int argc, char **argv)
         // No type is written into the entry point. WrapAsAUV2 reads it from the
         // component description the host instantiated it with, which is the only
         // source that stays right when one entry point answers to several types.
+        // Only MIDI types get MIDI entry points: auval warns about an effect that has them.
+        bool takesMidi = false;
+        for (const auto &w : units)
+          if (w.pluginIndex == u.pluginIndex)
+            takesMidi = takesMidi || w.type == "aumu" || w.type == "aumf" || w.type == "aumi";
         std::cout << "    + " << u.name << " entry " << on << " from WrapAsAUV2" << std::endl;
         cppf << "struct " << on << " : free_audio::auv2_wrapper::WrapAsAUV2 {\n"
              << "   " << on << "(AudioComponentInstance ci) :\n"
              << "         free_audio::auv2_wrapper::WrapAsAUV2(" << args << ", ci) {}"
              << "};\n"
-             << "AUSDK_COMPONENT_ENTRY(ausdk::AUMusicDeviceFactory, " << on << ");\n";
+             << "AUSDK_COMPONENT_ENTRY("
+             << (takesMidi ? "ausdk::AUMusicDeviceFactory" : "ausdk::AUBaseFactory") << ", " << on
+             << ");\n";
       }
 #else
       // TODO: this will be remove

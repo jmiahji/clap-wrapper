@@ -15,6 +15,8 @@
  */
 
 #include <clap/clap.h>
+#include <atomic>
+#include <cstdint>
 
 #ifdef __GNUC__
 #pragma GCC diagnostic push
@@ -56,6 +58,8 @@ class Parameter
 
   void updateInfo(const clap_plugin_t *plugin, const clap_plugin_params_t *clap_param_ext,
                   const clap_param_info_t &i);
+
+  std::atomic<uint64_t> lastHostWrite{0};
 
  private:
   clap_param_info_t _info;

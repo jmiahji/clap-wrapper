@@ -420,6 +420,8 @@ class WrapAsAUV2 : public ausdk::AUBase,
  protected:
   UInt32 GetAudioChannelLayout(AudioUnitScope scope, AudioUnitElement element,
                                AudioChannelLayout *outLayoutPtr, bool &outWritable) override;
+  std::vector<AudioChannelLayoutTag> GetChannelLayoutTags(AudioUnitScope scope,
+                                                          AudioUnitElement element) override;
 
  public:
   bool CanScheduleParameters() const override
@@ -1104,9 +1106,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // Held by Render() for its whole body, and taken by onIdle() to fence against
   // an in-flight render before it rebuilds the plugin. See onIdle().
   ClapWrapper::detail::shared::SpinLock _processLock;
-  // A host write to the bypass parameter is queued and the plugin has not been
-  // handed it yet. Set and cleared under _processLock; see setupParameters().
-  std::atomic<bool> _bypassWritePending{false};
+  // A parameter's host write numbered above _hostWritesHandedOver has not reached the plugin.
+  std::atomic<uint64_t> _hostWrites{0};
+  std::atomic<uint64_t> _hostWritesHandedOver{0};
 
   // the queue from audiothread to UI thread
   ClapWrapper::detail::shared::fixedqueue<queueEvent, 8192> _queueToUI;
